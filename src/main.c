@@ -1,23 +1,23 @@
 #include <stdint.h>
 #include <stdbool.h>
-#include <stdlib.h>
-
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 #include "driver/gpio.h"
-#include "driver/ledc.h"
 #include "driver/usb_serial_jtag.h"
 
 #include "esp_err.h"
+#include "esp_log.h"
+
+const char *TAG = "MotorTest";
 
 // -----------------------------
 // Pin config
 // -----------------------------
-#define M1_PHASE_GPIO   GPIO_NUM_21 // AIN1 / phase for motor A
-#define M1_ENABLE_GPIO  GPIO_NUM_22 // AIN2 / enable for motor A
-#define M2_PHASE_GPIO   GPIO_NUM_28 // BIN1 / phase for motor B
-#define M2_ENABLE_GPIO  GPIO_NUM_29 // BIN2 / enable for motor B
+#define M1_PHASE_GPIO   GPIO_NUM_17 // AIN1 / phase for motor A
+#define M1_ENABLE_GPIO  GPIO_NUM_18 // AIN2 / enable for motor A
+#define M2_PHASE_GPIO   GPIO_NUM_33 // BIN1 / phase for motor B
+#define M2_ENABLE_GPIO  GPIO_NUM_34 // BIN2 / enable for motor B
 
 // -----------------------------
 // Protocol bytes
@@ -26,40 +26,31 @@
 #define S_ERR           0xFF
 #define CMD_ROTATE      0x20
 
-// -----------------------------
-// LEDC PWM config
-// -----------------------------
-#define PWM_MODE        LEDC_LOW_SPEED_MODE
-#define PWM_TIMER       LEDC_TIMER_0
-#define PWM_CHANNEL_HI  LEDC_CHANNEL_0
-#define PWM_CHANNEL_LO  LEDC_CHANNEL_1
-#define PWM_RES         LEDC_TIMER_8_BIT
-#define PWM_FREQ_HZ     20000
+// Simple GPIO motor control (on/off + direction) for two motors.
 
-// -----------------------------
-// Motor tuning
-// -----------------------------
-// Higher percent = faster motor. If this goes up, MS_PER_MOTOR_REV usually needs to go down.
-#define MOTOR_DRIVE_PERCENT  70
-
-// Calibrate, time for the small gear / motor shaft to complete ONE revolution at MOTOR_DRIVE_PERCENT.
+// Calibrate: time (ms) for the motor shaft to complete ONE revolution.
+// Used by both motors for preset timing. Adjust to calibrate.
 #define MS_PER_MOTOR_REV     100
 
-// -----------------------------
-// Motor runtime state
-// -----------------------------
-static bool motor_active = false;
-static TickType_t motor_stop_tick = 0;
+// Motor runtime state (per motor)
+static bool motor_active_m1 = false;
+static bool motor_active_m2 = false;
+static TickType_t motor_stop_tick_m1 = 0;
+static TickType_t motor_stop_tick_m2 = 0;
 
 static void send_status(uint8_t b)
 {
-    usb_serial_jtag_write_bytes(&b, 1, pdMS_TO_TICKS(100));
+    esp_err_t err = usb_serial_jtag_write_bytes(&b, 1, pdMS_TO_TICKS(100));
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to send status byte 0x%02X: %s", b, esp_err_to_name(err));
+    }
 }
 
 static void motor_gpio_init(void)
 {
+    // Configure phase + enable pins for both motors as outputs
     gpio_config_t io_conf = {
-        .pin_bit_mask = (1ULL << M1_PHASE_GPIO) | (1ULL << M2_PHASE_GPIO),
+        .pin_bit_mask = (1ULL << M1_PHASE_GPIO) | (1ULL << M2_PHASE_GPIO) | (1ULL << M1_ENABLE_GPIO) | (1ULL << M2_ENABLE_GPIO),
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
@@ -67,84 +58,60 @@ static void motor_gpio_init(void)
     };
 
     ESP_ERROR_CHECK(gpio_config(&io_conf));
+    ESP_LOGI(TAG, "GPIO init: M1_PHASE=%d M1_ENABLE=%d M2_PHASE=%d M2_ENABLE=%d", M1_PHASE_GPIO, M1_ENABLE_GPIO, M2_PHASE_GPIO, M2_ENABLE_GPIO);
     ESP_ERROR_CHECK(gpio_set_level(M1_PHASE_GPIO, 0));
     ESP_ERROR_CHECK(gpio_set_level(M2_PHASE_GPIO, 0));
+    ESP_ERROR_CHECK(gpio_set_level(M1_ENABLE_GPIO, 0));
+    ESP_ERROR_CHECK(gpio_set_level(M2_ENABLE_GPIO, 0));
+    ESP_LOGI(TAG, "All GPIO pins set to 0");
 }
 
-static void motor_pwm_init(void)
+static void set_motor_enable(uint8_t motor, bool on)
 {
-    ledc_timer_config_t timer_conf = {
-        .speed_mode = PWM_MODE,
-        .duty_resolution = PWM_RES,
-        .timer_num = PWM_TIMER,
-        .freq_hz = PWM_FREQ_HZ,
-        .clk_cfg = LEDC_AUTO_CLK,
-    };
-
-    ESP_ERROR_CHECK(ledc_timer_config(&timer_conf));
-
-    ledc_channel_config_t ch_m1 = {
-        .gpio_num = M1_ENABLE_GPIO,
-        .speed_mode = PWM_MODE,
-        .channel = PWM_CHANNEL_HI,
-        .intr_type = LEDC_INTR_DISABLE,
-        .timer_sel = PWM_TIMER,
-        .duty = 0,
-        .hpoint = 0,
-    };
-
-    ESP_ERROR_CHECK(ledc_channel_config(&ch_m1));
-
-    ledc_channel_config_t ch_m2 = {
-        .gpio_num = M2_ENABLE_GPIO,
-        .speed_mode = PWM_MODE,
-        .channel = PWM_CHANNEL_LO,
-        .intr_type = LEDC_INTR_DISABLE,
-        .timer_sel = PWM_TIMER,
-        .duty = 0,
-        .hpoint = 0,
-    };
-
-    ESP_ERROR_CHECK(ledc_channel_config(&ch_m2));
-}
-
-static void set_enable_duty(uint32_t m1_duty, uint32_t m2_duty)
-{
-    ESP_ERROR_CHECK(ledc_set_duty(PWM_MODE, PWM_CHANNEL_HI, m1_duty));
-    ESP_ERROR_CHECK(ledc_update_duty(PWM_MODE, PWM_CHANNEL_HI));
-
-    ESP_ERROR_CHECK(ledc_set_duty(PWM_MODE, PWM_CHANNEL_LO, m2_duty));
-    ESP_ERROR_CHECK(ledc_update_duty(PWM_MODE, PWM_CHANNEL_LO));
-}
-
-static void set_motor_percent(int percent)
-{
-    if (percent > 100) {
-        percent = 100;
+    if (motor == 1) {
+        ESP_LOGI(TAG, "M1 enable: %d", on ? 1 : 0);
+        ESP_ERROR_CHECK(gpio_set_level(M1_ENABLE_GPIO, on ? 1 : 0));
+    } else if (motor == 2) {
+        ESP_LOGI(TAG, "M2 enable: %d", on ? 1 : 0);
+        ESP_ERROR_CHECK(gpio_set_level(M2_ENABLE_GPIO, on ? 1 : 0));
     }
-
-    if (percent < -100) {
-        percent = -100;
-    }
-
-    if (percent == 0) {
-        set_enable_duty(0, 0);
-        return;
-    }
-
-    uint32_t duty = (uint32_t)((abs(percent) * 255) / 100);
-    int phase_level = percent > 0 ? 1 : 0;
-
-    ESP_ERROR_CHECK(gpio_set_level(M1_PHASE_GPIO, phase_level));
-    ESP_ERROR_CHECK(gpio_set_level(M2_PHASE_GPIO, phase_level));
-
-    set_enable_duty(duty, duty);
 }
 
-static void stop_motor(void)
+static void set_motor_direction(uint8_t motor, bool forward)
 {
-    set_motor_percent(0);
-    motor_active = false;
+    if (motor == 1) {
+        ESP_LOGI(TAG, "M1 direction: %s", forward ? "forward" : "reverse");
+        ESP_ERROR_CHECK(gpio_set_level(M1_PHASE_GPIO, forward ? 1 : 0));
+    } else if (motor == 2) {
+        ESP_LOGI(TAG, "M2 direction: %s", forward ? "forward" : "reverse");
+        ESP_ERROR_CHECK(gpio_set_level(M2_PHASE_GPIO, forward ? 1 : 0));
+    }
+}
+
+static void stop_motor1(void)
+{
+    set_motor_enable(1, false);
+    motor_active_m1 = false;
+}
+
+static void stop_motor2(void)
+{
+    set_motor_enable(2, false);
+    motor_active_m2 = false;
+}
+
+static void start_motor1_manual(void)
+{
+    set_motor_direction(1, true);
+    set_motor_enable(1, true);
+    motor_active_m1 = false;
+}
+
+static void start_motor2_manual(void)
+{
+    set_motor_direction(2, true);
+    set_motor_enable(2, true);
+    motor_active_m2 = false;
 }
 
 static void start_motor_preset(uint8_t preset)
@@ -154,38 +121,32 @@ static void start_motor_preset(uint8_t preset)
         return;
     }
 
-    // Gear ratio:
-    // small gear = 11 teeth
-    // big gear   = 33 teeth
-    // ratio      = 3:1
-    //
-    // Preset 1 = 1 motor rev = 1/3 big gear turn
-    // Preset 2 = 2 motor revs = 2/3 big gear turn
-    // Preset 3 = 3 motor revs = 1 full big gear turn
-    // Preset 4 = 4 motor revs = 1 1/3 big gear turns
-    // Preset 5 = 5 motor revs = 1 2/3 big gear turns
-    // Preset 6 = 6 motor revs = 2 full big gear turns
-    // Presets in main.py
-    uint32_t run_ms = MS_PER_MOTOR_REV * preset;
+    // Run both motors forward at full (enable=1)
+    set_motor_direction(1, true);
+    set_motor_direction(2, true);
+    set_motor_enable(1, true);
+    set_motor_enable(2, true);
 
-    set_motor_percent(MOTOR_DRIVE_PERCENT);
-
-    motor_active = true;
-    motor_stop_tick = xTaskGetTickCount() + pdMS_TO_TICKS(run_ms);
+    // Set unified stop time based on single calibration for both motors
+    uint32_t run_ms = (uint32_t)MS_PER_MOTOR_REV * preset;
+    motor_active_m1 = true;
+    motor_active_m2 = true;
+    motor_stop_tick_m1 = xTaskGetTickCount() + pdMS_TO_TICKS(run_ms);
+    motor_stop_tick_m2 = xTaskGetTickCount() + pdMS_TO_TICKS(run_ms);
 
     send_status(S_OK);
 }
 
 static void check_motor_timeout(void)
 {
-    if (!motor_active) {
-        return;
-    }
-
     TickType_t now = xTaskGetTickCount();
 
-    if ((int32_t)(now - motor_stop_tick) >= 0) {
-        stop_motor();
+    if (motor_active_m1 && (int32_t)(now - motor_stop_tick_m1) >= 0) {
+        stop_motor1();
+    }
+
+    if (motor_active_m2 && (int32_t)(now - motor_stop_tick_m2) >= 0) {
+        stop_motor2();
     }
 }
 
@@ -203,12 +164,13 @@ static void usb_serial_init(void)
 
 void app_main(void)
 {
+    ESP_LOGI(TAG, "=== Motor Test Starting ===");
     motor_gpio_init();
-    motor_pwm_init();
     usb_serial_init();
+    ESP_LOGI(TAG, "Initialization complete, waiting for commands");
 
-    bool waiting_for_rotate_preset = false;
     uint8_t b = 0;
+    bool waiting_for_rotate_preset = false;
 
     while (true) {
         check_motor_timeout();
@@ -229,6 +191,30 @@ void app_main(void)
         // Python sends: [CMD_ROTATE, preset]
         if (b == CMD_ROTATE) {
             waiting_for_rotate_preset = true;
+            continue;
+        }
+
+        // Simple ASCII protocol:
+        // '1' -> Start Motor 1 (forward)
+        // '2' -> Stop Motor 1
+        // '3' -> Start Motor 2 (forward)
+        // '4' -> Stop Motor 2
+        if (b == '1') {
+            ESP_LOGI(TAG, "CMD: Start M1");
+            start_motor1_manual();
+            send_status(S_OK);
+        } else if (b == '2') {
+            ESP_LOGI(TAG, "CMD: Stop M1");
+            stop_motor1();
+            send_status(S_OK);
+        } else if (b == '3') {
+            ESP_LOGI(TAG, "CMD: Start M2");
+            start_motor2_manual();
+            send_status(S_OK);
+        } else if (b == '4') {
+            ESP_LOGI(TAG, "CMD: Stop M2");
+            stop_motor2();
+            send_status(S_OK);
         } else {
             send_status(S_ERR);
         }

@@ -44,7 +44,7 @@ class LockedSerial(Serial):
             super().write(b)
             super().flush()
 
-            deadline = time.monotonic() + 1.0
+            deadline = time.monotonic() + 2.0
 
             while time.monotonic() < deadline:
                 reply = super().read(1)
@@ -145,6 +145,16 @@ class App(tk.Tk):
             command=self.send_invalid,
         ).pack(padx=12, pady=6)
 
+        # Direct motor control
+        ttk.Label(self, text="Direct Motor Control").pack(padx=12, pady=(8, 0))
+        ctl_frame = ttk.Frame(self)
+        ctl_frame.pack(padx=12, pady=(0, 8))
+
+        ttk.Button(ctl_frame, text="Start M1", command=self.start_m1).grid(row=0, column=0, padx=4)
+        ttk.Button(ctl_frame, text="Stop M1", command=self.stop_m1).grid(row=0, column=1, padx=4)
+        ttk.Button(ctl_frame, text="Start M2", command=self.start_m2).grid(row=1, column=0, padx=4, pady=4)
+        ttk.Button(ctl_frame, text="Stop M2", command=self.stop_m2).grid(row=1, column=1, padx=4, pady=4)
+
         ttk.Button(
             self,
             text="Disconnect",
@@ -170,12 +180,12 @@ class App(tk.Tk):
             self.ser = LockedSerial(
                 self.port.get(),
                 9600,
-                timeout=0.05,
+                timeout=0.1,
                 write_timeout=1,
             )
 
             # Opening serial can reset ESP32 and create boot text.
-            time.sleep(1.0)
+            time.sleep(1.5)
             self.ser.reset_input_buffer()
 
         except SerialException as e:
@@ -196,36 +206,19 @@ class App(tk.Tk):
         try:
             reply = self.ser.transact(b)
 
-            if reply == bytes([S_ERR]):
-                self.after(
-                    0,
-                    lambda: showerror(
-                        "Device Error",
-                        "The device reported an invalid command.",
-                    ),
-                )
-            elif reply == b"":
-                self.after(
-                    0,
-                    lambda: showerror(
-                        "Serial Error",
-                        "No valid response received from the device.",
-                    ),
-                )
+            if not reply:
+                msg = "No valid response received from the device (timeout)."
+                self.after(0, lambda msg=msg: showerror("Serial Error", msg))
+            elif reply == bytes([S_ERR]):
+                msg = "The device reported an invalid command."
+                self.after(0, lambda msg=msg: showerror("Device Error", msg))
             elif reply != bytes([S_OK]):
-                self.after(
-                    0,
-                    lambda: showerror(
-                        "Serial Error",
-                        f"Unexpected device response: {reply!r}",
-                    ),
-                )
+                msg = f"Unexpected device response: {reply!r}"
+                self.after(0, lambda msg=msg: showerror("Serial Error", msg))
 
         except SerialException as e:
-            self.after(
-                0,
-                lambda: showerror("Serial Error", f"Write failed:\n{e}"),
-            )
+            msg = f"Write failed:\n{e}"
+            self.after(0, lambda msg=msg: showerror("Serial Error", msg))
 
     def preset_text(self, preset: int) -> str:
         if preset == 1:
@@ -254,6 +247,22 @@ class App(tk.Tk):
     @detached_callback
     def send_invalid(self):
         self.write(bytes([0xF0]))
+
+    @detached_callback
+    def start_m1(self):
+        self.write(b"1")
+
+    @detached_callback
+    def stop_m1(self):
+        self.write(b"2")
+
+    @detached_callback
+    def start_m2(self):
+        self.write(b"3")
+
+    @detached_callback
+    def stop_m2(self):
+        self.write(b"4")
 
     def disconnect(self, reopen=True):
         try:
